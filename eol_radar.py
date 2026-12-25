@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""EOL Radar v2 (local only, stdlib only, no network).
+
+Answers one question per dependency/runtime: will a security fix still
+arrive for this branch, and if not, what do I do next and by when?
+
+Statuses:
+  NO_FIX_COMING   branch past end-of-life; upgrading is the only remedy.
+  WINDOW_CLOSING  supported today, EOL within --warn-days.
+  SUPPORTED       fixes arrive if a vulnerability is found.
+  UNKNOWN         not in embedded data. Never read as safe.
+
+Honesty rules baked in (expert review 2026-12-25):
+  * A version *range* (>=3.9, ^4.2, ~> 7.1) is not an installed version:
+    the result is marked provisional and the plan says verify first.
+  * Wildcards / "latest" / "lts/*" are UNKNOWN, not guessed.
+  * Where the project publishes no EOL date, eol=null (SUPPORTED, no date).
+  * Coverage is reported (known/total); unknowns are never silently dropped.
+  * Data age is reported; stale data (>180 days) raises a warning.
+"""
+import argparse, calendar, json, re, sys
+from datetime import date
+from pathlib import Path
+
+HERE = Path(__file__).parent
+STALE_DAYS = 180
+
+def load_data(path=HERE / "eol_data.json"):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+def parse_eol(s):
+    parts = s.split("-")
+    if len(parts) == 2:  # month precision -> end of that month, flagged approx
+        y, m = int(parts[0]), int(parts[1])
+        return date(y, m, calendar.monthrange(y, m)[1])
+    return date.fromisoformat(s)
+
+def branch_of(product, version, data):
+    v = re.sub(r"^[^\d]*", "", str(version).strip())
+    nums = [n for n in re.split(r"[.\-+_]", v) if n.isdigit()]
+    if not nums:
+        return v
+    key = data["products"].get(product, {}).get("branch_key", "minor")
+    if key == "major":
+        return nums[0]
+    return ".".join(nums[:2]) if len(nums) >= 2 else nums[0]
+
+def _ver_tuple(branch):
+    return tuple(int(n) for n in branch.split(".") if n.isdigit())
+
+def recommended_target(product, data, today):
+    """Supported branch with the longest remaining runway (EOL latest).
+    Branches with no announced EOL count as supported but rank below dated
+    ones, since their runway is unverifiable. Returns (branch, eol) or None."""
+    prod = data["products"].get(product)
+    if not prod:
+        return None
+    dated, undated = [], []
+    for br, entry in prod["versions"].items():
+        if entry.get("eol"):
+            if parse_eol(entry["eol"]) >= today:
+                dated.append((parse_eol(entry["eol"]), _ver_tuple(br), br, entry["eol"]))
+        else:
+            undated.append((_ver_tuple(br), br))
+    if undated:
+        # newest normal-maintenance branch; recommending a dated branch that
+        # closes in weeks (Ruby 3.3) over it would waste the user's upgrade
+        undated.sort()
+        return undated[-1][1], None
+    if dated:
+        dated.sort()
+        return dated[-1][2], dated[-1][3]
+    return None
+
+def classify(product, version, data, today, warn_days=180, spec="pinned", origin=""):
+    base = {"product": product, "version": str(version), "spec": spec,
+            "origin": origin, "provisional": spec != "pinned"}
+    prod = data["products"].get(product)
+    if not prod or spec == "wildcard" or not re.search(r"\d", str(version)):
+        return {**base, "status": "UNKNOWN", "eol": None, "source": None,
+                "note": "no embedded data / unresolvable spec"}
+    br = branch_of(product, version, data)
+    entry = prod["versions"].get(br)
+    if not entry:
+        return {**base, "branch": br, "status": "UNKNOWN", "eol": None,
+                "source": prod["source"], "source_url": prod.get("source_url"),
+                "note": "branch not in embedded data"}
+    src = {"source": prod["source"], "source_url": prod.get("source_url")}
+    if not entry.get("eol"):
+        return {**base, "branch": br, "status": "SUPPORTED", "eol": None,
+                "precision": entry.get("precision"), "days_to_eol": None,
+                "note": entry.get("note", "EOL date not announced"), **src}
+    eol = parse_eol(entry["eol"])
+    days = (eol - today).days
+    status = ("NO_FIX_COMING" if days < 0 else
+              "WINDOW_CLOSING" if days <= warn_days else "SUPPORTED")
+    out = {**base, "branch": br, "status": status, "eol": entry["eol"],
+           "precision": entry.get("precision"), "days_to_eol": days, **src}
+    if status != "SUPPORTED":
+        tgt = recommended_target(product, data, today)
+        if tgt:
+            out["target_branch"], out["target_eol"] = tgt
+    return out
+
+# ---------- dependency file parsers ----------
+# Each returns list of dicts: {name, version, spec, origin}
+# spec: pinned | range | wildcard
+
+def _spec_of(raw):
+    raw = str(raw).strip()
+    if raw in ("", "*", "latest") or "x" in raw.lower().split(".")[-1:] and not re.search(r"\d+\.\d+", raw):
+        return raw, "wildcard"
+    if re.search(r"(>=|<=|>|<|~=|\^|~|\|\||\s-\s|,)", raw):
+        m = re.search(r"\d+(?:\.\d+)*", raw)
+        return (m.group(0) if m else raw), "range"
+    m = re.search(r"\d+(?:\.\d+)*", raw)
+    return (m.group(0) if m else raw), "pinned"
+
+def _dep(name, raw, origin):
+    ver, spec = _spec_of(raw)
+    return {"name": name.strip().lower(), "version": ver, "spec": spec, "origin": origin}
+
+def parse_requirements(text, origin="requirements.txt"):
+    out = []
+    for line in text.splitlines():
+        line = line.split("#")[0].split(";")[0].strip()
+        if not line or line.startswith("-") or "://" in line:
+            continue
+        m = re.match(r"([A-Za-z0-9_.\-]+)\s*(?:\[[^\]]*\])?\s*(.*)$", line)
+        if m:
+            out.append(_dep(m.group(1), m.group(2) or "*", origin))
+    return out
+
+def parse_package_json(text, origin="package.json"):
+    obj = json.loads(text)
+    out = []
+    for section in ("dependencies", "devDependencies"):
+        for name, ver in (obj.get(section) or {}).items():
+            out.append(_dep(name, ver, origin))
+    engines = obj.get("engines") or {}
+    if "node" in engines:
+        out.append(_dep("node", engines["node"], origin + ":engines"))
+    volta = obj.get("volta") or {}
+    if "node" in volta:
+        out.append(_dep("node", volta["node"], origin + ":volta"))
+    return out
+
+def parse_pyproject(text, origin="pyproject.toml"):
+    out = []
+    try:
+        import tomllib
+        obj = tomllib.loads(text)
+    except Exception:
+        obj = None
+    if obj is not None:
+        proj = obj.get("project") or {}
+        if proj.get("requires-python"):
+            out.append(_dep("python", proj["requires-python"], origin + ":requires-python"))
+        for req in proj.get("dependencies") or []:
+            out += parse_requirements(str(req), origin)
+        poetry = ((obj.get("tool") or {}).get("poetry") or {}).get("dependencies") or {}
+        for name, ver in poetry.items():
+            if isinstance(ver, dict):
+                ver = ver.get("version", "*")
+            out.append(_dep("python" if name.lower() == "python" else name, ver, origin + ":poetry"))
+        return out
+    for m in re.finditer(r'requires-python\s*=\s*"([^"]+)"', text):
+        out.append(_dep("python", m.group(1), origin))
+    return out
+
+def parse_composer_json(text, origin="composer.json"):
+    obj = json.loads(text)
+    out = []
+    for section in ("require", "require-dev"):
+        for name, ver in (obj.get(section) or {}).items():
+            out.append(_dep(name, ver, origin))
+    platform = ((obj.get("config") or {}).get("platform") or {})
+    if "php" in platform:
+        out.append(_dep("php", platform["php"], origin + ":platform"))
+    return out
+
+def parse_gemfile(text, origin="Gemfile"):
+    out = []
+    m = re.search(r'^\s*ruby\s+["\']([^"\']+)["\']', text, re.M)
+    if m:
+        out.append(_dep("ruby", m.group(1), origin))
+    for m in re.finditer(r'^\s*gem\s+["\']([^"\']+)["\']\s*(?:,\s*["\']([^"\']+)["\'])?', text, re.M):
+        out.append(_dep(m.group(1), m.group(2) or "*", origin))
+    return out
+
+def parse_gemfile_lock(text, origin="Gemfile.lock"):
+    out = []
+    m = re.search(r"RUBY VERSION\s*\n\s*ruby\s+([\d.]+)", text)
+    if m:
+        out.append(_dep("ruby", m.group(1), origin))
+    for m in re.finditer(r"^    ([A-Za-z0-9_\-]+) \(([\d.]+)\)", text, re.M):
+        out.append(_dep(m.group(1), m.group(2), origin))
+    return out
+
+_IMAGE_PRODUCTS = {"python", "node", "php", "ruby", "postgres", "postgresql"}
+
+def _image_dep(image, origin):
+    image = image.strip().strip('"\'')
+    name_tag = image.split("/")[-1]
+    if ":" not in name_tag:
+        return None
+    name, tag = name_tag.split(":", 1)
+    if name.lower() not in _IMAGE_PRODUCTS:
+        return None
+    return _dep(name, tag, origin)
+
+def parse_dockerfile(text, origin="Dockerfile"):
+    out = []
+    for m in re.finditer(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)", text, re.M | re.I):
+        d = _image_dep(m.group(1), origin)
+        if d:
+            out.append(d)
+    return out
+
+def parse_compose(text, origin="docker-compose.yml"):
+    out = []
+    for m in re.finditer(r"^\s*image:\s*(\S+)", text, re.M):
+        d = _image_dep(m.group(1), origin)
+        if d:
+            out.append(d)
+    return out
+
+def parse_version_file(text, product, origin):
+    first = text.strip().splitlines()[0].strip() if text.strip() else ""
+    return [_dep(product, first, origin)] if first else []
+
+PARSERS_BY_NAME = {
+    "requirements.txt": parse_requirements,
+    "package.json": parse_package_json,
+    "pyproject.toml": parse_pyproject,
+    "composer.json": parse_composer_json,
+    "gemfile": parse_gemfile,
+    "gemfile.lock": parse_gemfile_lock,
+    "dockerfile": parse_dockerfile,
+    "docker-compose.yml": parse_compose,
+    "docker-compose.yaml": parse_compose,
+    "compose.yml": parse_compose,
+    "compose.yaml": parse_compose,
+}
+VERSION_FILES = {".nvmrc": "node", ".node-version": "node",
+                 ".python-version": "python", ".ruby-version": "ruby",
+                 "runtime.txt": "python"}
+
+def parse_file(path):
+    p = Path(path)
+    text = p.read_text(encoding="utf-8", errors="replace")
+    name = p.name.lower()
+    if name in VERSION_FILES:
+        return parse_version_file(text, VERSION_FILES[name], p.name)
+    if name.startswith("dockerfile"):
+        return parse_dockerfile(text, p.name)
+    if name.startswith("requirements") and name.endswith(".txt"):
+        return parse_requirements(text, p.name)
+    parser = PARSERS_BY_NAME.get(name)
+    if not parser:
+        raise ValueError(f"صيغة غير مدعومة / unsupported file: {p.name} "
+                         f"(supported: {', '.join(sorted(PARSERS_BY_NAME))}, "
+                         f"{', '.join(sorted(VERSION_FILES))})")
+    return parser(text, p.name)
+
+def scan(deps, data, today, warn_days=180):
+    aliases = data.get("package_aliases", {})
+    seen, results = set(), []
+    for d in deps:
+        if isinstance(d, tuple):  # backward compat (name, version)
+            d = {"name": d[0], "version": d[1], "spec": "pinned", "origin": ""}
+        product = aliases.get(d["name"], d["name"])
+        key = (product, d["version"], d["spec"], d.get("origin", ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        if product in data["products"]:
+            results.append(classify(product, d["version"], data, today,
+                                    warn_days, d["spec"], d.get("origin", "")))
+        else:
+            results.append({"product": d["name"], "version": d["version"],
+                            "spec": d["spec"], "origin": d.get("origin", ""),
+                            "provisional": d["spec"] != "pinned",
+                            "status": "UNKNOWN", "eol": None, "source": None})
+    order = {"NO_FIX_COMING": 0, "WINDOW_CLOSING": 1, "SUPPORTED": 2, "UNKNOWN": 3}
+    return sorted(results, key=lambda r: (order[r["status"]],
+                                          r.get("days_to_eol") if r.get("days_to_eol") is not None else 10**9,
+                                          r["product"]))
+
+# ---------- report ----------
+
+LABELS = {
+    "NO_FIX_COMING": ("منتهي الدعم — لا إصلاح قادم لهذا الفرع",
+                      "Past EOL — no fix is coming for this branch"),
+    "WINDOW_CLOSING": ("الدعم ينتهي قريبًا — الإصلاحات ما تزال تصل",
+                       "EOL approaching — fixes still arrive for now"),
+    "SUPPORTED": ("مدعوم — الإصلاح يصل عند وجود ثغرة",
+                  "Supported — a fix would arrive if a vuln is found"),
+    "UNKNOWN": ("غير معروف — لا بيانات مضمنة (ليس «آمنًا»)",
+                "Unknown — no embedded data (NOT 'safe')"),
+}
+
+def summary(results):
+    counts = {k: 0 for k in LABELS}
+    for r in results:
+        counts[r["status"]] += 1
+    known = len(results) - counts["UNKNOWN"]
+    return {"total": len(results), "known": known, "counts": counts}
+
+def _line(r):
+    ar, en = LABELS[r["status"]]
+    bits = [f"- **{r['product']} {r['version']}**"]
+    if r.get("origin"):
+        bits.append(f"({r['origin']})")
+    bits.append(f"— {ar} / {en}")
+    if r.get("eol"):
+        approx = "≈" if r.get("precision") == "month" else ""
+        bits.append(f"| EOL: {approx}{r['eol']}")
+    d = r.get("days_to_eol")
+    if d is not None:
+        bits.append(f"| {'انتهى منذ ' + str(-d) + ' يومًا' if d < 0 else 'متبقٍّ ' + str(d) + ' يومًا'}"
+                    f" / {'ended ' + str(-d) + 'd ago' if d < 0 else str(d) + 'd left'}")
+    if r.get("target_branch"):
+        bits.append(f"| الهدف المقترح/Target: {r['product']} {r['target_branch']}"
+                    + (f" (EOL {r['target_eol']})" if r.get("target_eol") else ""))
+    if r.get("provisional"):
+        bits.append("| ⚠️ نطاق نسخ لا نسخة مثبّتة — تحقق من المثبّت فعليًا (ملف القفل) قبل الحكم"
+                    " / version range, not installed version — verify the lockfile first")
+    if r.get("note") and r["status"] == "SUPPORTED" and not r.get("eol"):
+        bits.append(f"| {r['note']}")
+    line = " ".join(bits)
+    if r.get("source"):
+        line += f"\n  المصدر/Source: {r['source']}" + (f" — {r['source_url']}" if r.get("source_url") else "")
+    return line
+
+def report(results, today, data=None, unknown_cap=15):
+    s = summary(results)
+    L = [f"# رادار نهاية الدعم / EOL Radar — {today.isoformat()}", ""]
+    if data:
+        compiled = data.get("_meta", {}).get("compiled")
+        if compiled:
+            age = (today - date.fromisoformat(compiled)).days
+            L.append(f"بيانات EOL جُمعت {compiled} (عمرها {age} يومًا) من صفحات الدعم الرسمية لكل منتج."
+                     f" / EOL data compiled {compiled} ({age}d old) from each product's official support page.")
+            if age > STALE_DAYS:
+                L.append("⚠️ **البيانات قديمة** — التواريخ قد تكون تغيرت؛ أعد التحقق من المصادر الرسمية قبل الاعتماد."
+                         " / **Stale data** — re-verify against official sources before relying on this.")
+            L.append("")
+    L += [f"**الخلاصة:** فُحص {s['total']} عنصرًا؛ معروف الحكم {s['known']}، "
+          f"منتهي الدعم {s['counts']['NO_FIX_COMING']}، ينتهي قريبًا {s['counts']['WINDOW_CLOSING']}، "
+          f"مدعوم {s['counts']['SUPPORTED']}، غير معروف {s['counts']['UNKNOWN']} (غير المعروف ليس آمنًا).",
+          f"**Summary:** {s['total']} checked, {s['known']} with a verdict, "
+          f"{s['counts']['NO_FIX_COMING']} past EOL, {s['counts']['WINDOW_CLOSING']} closing, "
+          f"{s['counts']['SUPPORTED']} supported, {s['counts']['UNKNOWN']} unknown (unknown ≠ safe).", ""]
+    known = [r for r in results if r["status"] != "UNKNOWN"]
+    unknown = [r for r in results if r["status"] == "UNKNOWN"]
+    for r in known:
+        L.append(_line(r))
+    if unknown:
+        L += ["", f"## غير معروف الحكم ({len(unknown)}) / Unknown ({len(unknown)})",
+              "لا بيانات مضمنة لهذه العناصر؛ لا يعني ذلك أنها آمنة ولا أنها خطرة — يعني أن الأداة لا تعرف. "
+              "تحقق يدويًا من سياسة دعم كل مشروع مهم منها. / No embedded data: neither safe nor "
+              "dangerous, just unknown. Check each important one's support policy manually.", ""]
+        for r in unknown[:unknown_cap]:
+            L.append(_line(r))
+        if len(unknown) > unknown_cap:
+            L.append(f"- … و{len(unknown) - unknown_cap} عنصرًا آخر (القائمة الكاملة في مخرجات JSON) "
+                     f"/ and {len(unknown) - unknown_cap} more (full list in JSON output)")
+    def names(status):
+        return ", ".join(f"{r['product']} {r['version']}" for r in results if r["status"] == status) or "—"
+    L += ["", "## خطة ترقية مرحلية / Phased upgrade plan",
+          "### المرحلة 1 — فوري / Phase 1 — immediate",
+          names("NO_FIX_COMING"),
+          "1) تحقق أولًا من النسخة المثبّتة فعليًا إن كان الإدخال نطاقًا. 2) رقِّ الفرع نفسه إلى الهدف المقترح؛ "
+          "لا تنتظر إصلاحًا لن يأتي، ولا تقفز عدة إصدارات كبرى دفعة واحدة في الأطر — خطوة فرعًا فرعًا مع إصلاح تحذيرات الإهمال. "
+          "3) قبل الترقية: نسخة احتياطية/لقطة (حاسمة لقواعد البيانات)، وتشغيل الاختبارات، وخطة رجوع مكتوبة. "
+          "4) إن تعذرت الترقية الآن: قلّل التعرض (لا وصول عام مباشر، عزل شبكي) وسجّل قرار قبول المخاطرة بتاريخ مراجعة.",
+          "1) Verify the actually-installed version if the input was a range. 2) Upgrade the branch itself to the "
+          "suggested target; do not wait for a fix that will not come, and do not jump several majors at once in "
+          "frameworks — step branch by branch, fixing deprecations. 3) Before upgrading: backup/snapshot (critical "
+          "for databases), run tests, write a rollback plan. 4) If you cannot upgrade now: reduce exposure (no "
+          "direct public access, network isolation) and record a risk-acceptance decision with a review date.", "",
+          "### المرحلة 2 — خلال دورة التخطيط / Phase 2 — this planning cycle",
+          names("WINDOW_CLOSING"),
+          "جدول الترقية قبل تاريخ الانتهاء بهامش اختبار، وفضّل هدفًا بعيد الانتهاء حتى لا تكرر العمل بعد أشهر. "
+          "/ Schedule the upgrade before the EOL date with testing margin; prefer a long-runway target so you "
+          "do not repeat this in a few months.", "",
+          "### المرحلة 3 — مراقبة واستكمال بيانات / Phase 3 — monitor & fill gaps",
+          names("SUPPORTED") + " | غير معروف/unknown: " + str(len(unknown)),
+          "المدعوم: أعد الفحص دوريًا وثبّت إصلاحات الفرع نفسه. غير المعروف: تحقق يدويًا من سياسة دعم المشروع قبل أي اطمئنان. "
+          "/ Supported: re-scan periodically and actually install the branch's fixes. Unknown: check the project's "
+          "support policy manually before trusting it.", "",
+          "⚠️ حدود ومسؤولية: أداة محلية ببيانات مضمنة محدودة (8 منتجات) بلا تحديث آلي وبلا بيانات ثغرات؛ "
+          "تنبيه فائت ممكن ومتوقع خارج التغطية. «مدعوم» لا يعني خاليًا من الثغرات، و«منتهي الدعم» لا يعني مخترقًا. "
+          "لا يُعتمد عليها وحدها لقرار أمني، وأعد التحقق من المصدر الرسمي المذكور بجانب كل سطر قبل ترقية ملزمة.",
+          "⚠️ Limits & liability: local tool, small embedded dataset (8 products), no auto-refresh, no vulnerability "
+          "data; a missed alert is possible and expected outside coverage. 'Supported' ≠ vulnerability-free; "
+          "'past EOL' ≠ compromised. Do not rely on it alone for a security decision; re-verify each line's official "
+          "source before a binding upgrade."]
+    return "\n".join(L)
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="EOL Radar — local, stdlib only, no network")
+    ap.add_argument("--file", action="append", default=[],
+                    help="dependency file, format auto-detected by name (repeatable): "
+                         "requirements.txt, package.json, pyproject.toml, composer.json, "
+                         "Gemfile, Gemfile.lock, Dockerfile, docker-compose.yml, .nvmrc, .python-version ...")
+    ap.add_argument("--requirements"); ap.add_argument("--package-json")
+    ap.add_argument("--runtime", action="append", default=[], help="e.g. python=3.9 node=18 php=8.1 postgres=14")
+    ap.add_argument("--today", default=None, help="YYYY-MM-DD (testing)")
+    ap.add_argument("--warn-days", type=int, default=180)
+    ap.add_argument("--format", choices=("text", "json"), default="text")
+    ap.add_argument("--fail-on", choices=("eol", "window", "never"), default="never",
+                    help="exit 1 if any NO_FIX_COMING (eol) or also WINDOW_CLOSING (window); for CI")
+    a = ap.parse_args(argv)
+    deps = []
+    try:
+        for f in a.file:
+            deps += parse_file(f)
+        if a.requirements:
+            deps += parse_requirements(Path(a.requirements).read_text(encoding="utf-8"), Path(a.requirements).name)
+        if a.package_json:
+            deps += parse_package_json(Path(a.package_json).read_text(encoding="utf-8"), Path(a.package_json).name)
+    except (OSError, ValueError, json.JSONDecodeError) as e:
+        print(f"خطأ في قراءة الإدخال / input error: {e}", file=sys.stderr)
+        return 2
+    for rt in a.runtime:
+        name, _, ver = rt.partition("=")
+        deps.append(_dep(name, ver, "--runtime"))
+    if not deps:
+        print("لا مدخلات: مرّر --file و/أو --runtime / no inputs: pass --file and/or --runtime", file=sys.stderr)
+        return 2
+    today = date.fromisoformat(a.today) if a.today else date.today()
+    data = load_data()
+    results = scan(deps, data, today, a.warn_days)
+    if a.format == "json":
+        print(json.dumps({"date": today.isoformat(), "data_compiled": data["_meta"]["compiled"],
+                          "summary": summary(results), "results": results},
+                         ensure_ascii=False, indent=2))
+    else:
+        print(report(results, today, data))
+    if a.fail_on != "never":
+        bad = {"NO_FIX_COMING"} | ({"WINDOW_CLOSING"} if a.fail_on == "window" else set())
+        if any(r["status"] in bad for r in results):
+            return 1
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,160 @@
+import json, unittest
+from datetime import date
+from pathlib import Path
+from eol_radar import (load_data, classify, parse_requirements, parse_package_json,
+                       parse_composer_json, parse_gemfile, parse_gemfile_lock,
+                       parse_dockerfile, parse_compose, parse_pyproject,
+                       parse_file, scan, report, summary, recommended_target, main)
+
+DATA = load_data()
+TODAY = date(2026, 12, 25)
+SAMPLES = Path(__file__).parent / "samples"
+
+class TestClassify(unittest.TestCase):
+    def test_past_eol_is_no_fix_coming(self):
+        r = classify("django", "3.2.25", DATA, TODAY)
+        self.assertEqual((r["status"], r["eol"]), ("NO_FIX_COMING", "2024-04-01"))
+        self.assertEqual(r["target_branch"], "5.2")  # longest runway (LTS)
+
+    def test_window_closing(self):
+        self.assertEqual(classify("node", "22.11.0", DATA, TODAY)["status"], "WINDOW_CLOSING")
+        self.assertEqual(classify("php", "8.2.30", DATA, TODAY)["status"], "WINDOW_CLOSING")  # EOL 2026-12-31
+
+    def test_supported_current_branches_not_unknown(self):
+        # v1 said UNKNOWN for these current branches — a trust-killer
+        for prod, ver in [("python", "3.13.1"), ("python", "3.14.0"), ("node", "26.1.0"),
+                          ("django", "6.1.0"), ("php", "8.4.2"), ("laravel", "13.0"),
+                          ("postgresql", "17.2"), ("rails", "8.1.0")]:
+            self.assertEqual(classify(prod, ver, DATA, TODAY)["status"], "SUPPORTED", (prod, ver))
+
+    def test_odd_node_and_non_lts_django_now_known(self):
+        self.assertEqual(classify("node", "25.0.0", DATA, TODAY)["status"], "NO_FIX_COMING")
+        self.assertEqual(classify("django", "5.1.4", DATA, TODAY)["status"], "NO_FIX_COMING")
+
+    def test_ruby_undated_branch_supported_without_invented_date(self):
+        r = classify("ruby", "3.4.1", DATA, TODAY)
+        self.assertEqual(r["status"], "SUPPORTED")
+        self.assertIsNone(r["eol"])
+
+    def test_unknown_branch_not_safe(self):
+        self.assertEqual(classify("python", "3.7.9", DATA, TODAY)["status"], "UNKNOWN")
+        self.assertEqual(classify("python", "latest", DATA, TODAY, spec="wildcard")["status"], "UNKNOWN")
+
+    def test_range_is_provisional(self):
+        r = classify("python", "3.10", DATA, TODAY, spec="range")
+        self.assertTrue(r["provisional"])
+        self.assertEqual(r["status"], "NO_FIX_COMING")  # lower bound, flagged
+
+    def test_month_precision_end_of_month(self):
+        r = classify("django", "6.0.1", DATA, date(2027, 4, 15))
+        self.assertEqual(r["status"], "WINDOW_CLOSING")  # not yet past Apr 2027
+
+    def test_every_product_has_official_source(self):
+        self.assertEqual(len(DATA["products"]), 8)
+        for name, prod in DATA["products"].items():
+            self.assertTrue(prod["source"], name)
+            self.assertTrue(prod["source_url"], name)
+
+    def test_target_is_supported(self):
+        for prod in DATA["products"]:
+            tgt = recommended_target(prod, DATA, TODAY)
+            self.assertIsNotNone(tgt, prod)
+            self.assertEqual(classify(prod, tgt[0], DATA, TODAY)["status"], "SUPPORTED", prod)
+
+class TestParsing(unittest.TestCase):
+    def test_requirements_specs(self):
+        deps = parse_requirements("Django==3.2.25\n# c\nrequests>=2.31\n-r other.txt\nflask\n")
+        by = {d["name"]: d for d in deps}
+        self.assertEqual(by["django"]["spec"], "pinned")
+        self.assertEqual(by["requests"]["spec"], "range")
+        self.assertEqual(by["flask"]["spec"], "wildcard")
+
+    def test_package_json_engines_and_volta(self):
+        deps = parse_package_json('{"engines":{"node":">=18"},"volta":{"node":"20.11.0"},'
+                                  '"dependencies":{"express":"^4.18.2"}}')
+        nodes = [d for d in deps if d["name"] == "node"]
+        self.assertEqual({d["spec"] for d in nodes}, {"range", "pinned"})
+
+    def test_composer(self):
+        deps = parse_composer_json((SAMPLES / "laravel-app/composer.json").read_text())
+        by = {d["name"]: d for d in deps}
+        self.assertEqual(by["laravel/framework"]["version"], "10.0")
+        self.assertEqual(by["php"]["version"], "8.1.27")  # platform pin wins as its own entry
+
+    def test_gemfile_and_lock(self):
+        g = parse_gemfile((SAMPLES / "rails-app/Gemfile").read_text())
+        self.assertIn(("rails", "7.1.0", "range"),
+                      [(d["name"], d["version"], d["spec"]) for d in g])
+        lock = parse_gemfile_lock((SAMPLES / "rails-app/Gemfile.lock").read_text())
+        self.assertIn(("rails", "7.1.3", "pinned"),
+                      [(d["name"], d["version"], d["spec"]) for d in lock])
+        self.assertIn("3.2.2", [d["version"] for d in lock if d["name"] == "ruby"])
+
+    def test_dockerfile_and_compose(self):
+        d = parse_dockerfile((SAMPLES / "laravel-app/Dockerfile").read_text())
+        self.assertEqual({(x["name"], x["version"]) for x in d},
+                         {("php", "8.1"), ("node", "18")})
+        c = parse_compose((SAMPLES / "laravel-app/docker-compose.yml").read_text())
+        self.assertEqual([(x["name"], x["version"]) for x in c], [("postgres", "14")])
+
+    def test_pyproject(self):
+        deps = parse_pyproject((SAMPLES / "django-app/pyproject.toml").read_text())
+        by = {d["name"]: d for d in deps}
+        self.assertEqual(by["python"]["spec"], "range")       # >=3.10 is a floor, not installed
+        self.assertEqual(by["django"]["spec"], "range")
+
+    def test_parse_file_autodetect_and_reject(self):
+        self.assertTrue(parse_file(SAMPLES / "django-app/.python-version"))
+        with self.assertRaises(ValueError):
+            parse_file(Path(__file__).parent / "README.md")
+
+class TestScanReportCli(unittest.TestCase):
+    def test_realistic_laravel_stack(self):
+        deps = []
+        for f in ("composer.json", "Dockerfile", "docker-compose.yml"):
+            deps += parse_file(SAMPLES / "laravel-app" / f)
+        res = scan(deps, DATA, TODAY)
+        by = {(r["product"], r["version"]): r["status"] for r in res}
+        self.assertEqual(by[("laravel", "10.0")], "NO_FIX_COMING")
+        self.assertEqual(by[("php", "8.1.27")], "NO_FIX_COMING")
+        self.assertEqual(by[("node", "18")], "NO_FIX_COMING")
+        self.assertEqual(by[("postgresql", "14")], "NO_FIX_COMING")
+        self.assertEqual(by[("guzzlehttp/guzzle", "7.2")], "UNKNOWN")
+        s = summary(res)
+        self.assertEqual(s["known"] + s["counts"]["UNKNOWN"], s["total"])
+
+    def test_dedupe_same_origin(self):
+        res = scan([("node", "18"), ("node", "18")], DATA, TODAY)
+        self.assertEqual(len(res), 1)
+
+    def test_report_coverage_target_and_limits(self):
+        res = scan([("django", "3.2.25"), ("requests", "2.31.0")], DATA, TODAY)
+        txt = report(res, TODAY, DATA)
+        for needle in ("الخلاصة", "الهدف المقترح", "5.2", "حدود ومسؤولية",
+                       "غير معروف", "Phased upgrade plan", "نسخة احتياطية"):
+            self.assertIn(needle, txt)
+
+    def test_stale_data_warning(self):
+        res = scan([("node", "22")], DATA, date(2028, 1, 1))
+        self.assertIn("البيانات قديمة", report(res, date(2028, 1, 1), DATA))
+
+    def test_cli_json_and_fail_on(self):
+        import io, contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = main(["--runtime", "php=8.1", "--today", "2026-12-25",
+                         "--format", "json", "--fail-on", "eol"])
+        self.assertEqual(code, 1)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["results"][0]["status"], "NO_FIX_COMING")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--runtime", "php=8.4", "--today", "2026-12-25",
+                                   "--fail-on", "eol"]), 0)
+
+    def test_cli_no_input_is_error_not_silence(self):
+        import io, contextlib
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main([]), 2)
+
+if __name__ == "__main__":
+    unittest.main()

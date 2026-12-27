@@ -131,18 +131,46 @@ def parse_requirements(text, origin="requirements.txt"):
             out.append(_dep(m.group(1), m.group(2) or "*", origin))
     return out
 
-def parse_package_json(text, origin="package.json"):
+# Structurally wrong JSON (valid syntax, wrong shape: top-level list,
+# "dependencies" as a list, a version as an object...) is an input error,
+# not a crash: raise ValueError, which main() already maps to exit 2.
+# Only these shape checks are added -- no broad except, so real bugs
+# still surface as tracebacks.
+def _json_obj(text, origin):
     obj = json.loads(text)
+    if not isinstance(obj, dict):
+        raise ValueError(f"{origin}: بنية JSON غير صالحة / invalid JSON structure: "
+                         f"expected an object at top level, got {type(obj).__name__}")
+    return obj
+
+def _json_section(obj, key, origin):
+    sec = obj.get(key)
+    if sec is None:  # absent or explicit null section = no entries
+        return {}
+    if not isinstance(sec, dict):
+        raise ValueError(f"{origin}: بنية JSON غير صالحة / invalid JSON structure: "
+                         f"'{key}' must be an object, got {type(sec).__name__}")
+    return sec
+
+def _json_dep(name, ver, origin, where):
+    if isinstance(ver, bool) or not isinstance(ver, (str, int, float)):
+        raise ValueError(f"{origin}: بنية JSON غير صالحة / invalid JSON structure: "
+                         f"version of '{name}' in '{where}' must be a string, "
+                         f"got {type(ver).__name__}")
+    return _dep(name, ver, origin)
+
+def parse_package_json(text, origin="package.json"):
+    obj = _json_obj(text, origin)
     out = []
     for section in ("dependencies", "devDependencies"):
-        for name, ver in (obj.get(section) or {}).items():
-            out.append(_dep(name, ver, origin))
-    engines = obj.get("engines") or {}
+        for name, ver in _json_section(obj, section, origin).items():
+            out.append(_json_dep(name, ver, origin, section))
+    engines = _json_section(obj, "engines", origin)
     if "node" in engines:
-        out.append(_dep("node", engines["node"], origin + ":engines"))
-    volta = obj.get("volta") or {}
+        out.append(_json_dep("node", engines["node"], origin + ":engines", "engines"))
+    volta = _json_section(obj, "volta", origin)
     if "node" in volta:
-        out.append(_dep("node", volta["node"], origin + ":volta"))
+        out.append(_json_dep("node", volta["node"], origin + ":volta", "volta"))
     return out
 
 def parse_pyproject(text, origin="pyproject.toml"):
@@ -169,14 +197,14 @@ def parse_pyproject(text, origin="pyproject.toml"):
     return out
 
 def parse_composer_json(text, origin="composer.json"):
-    obj = json.loads(text)
+    obj = _json_obj(text, origin)
     out = []
     for section in ("require", "require-dev"):
-        for name, ver in (obj.get(section) or {}).items():
-            out.append(_dep(name, ver, origin))
-    platform = ((obj.get("config") or {}).get("platform") or {})
+        for name, ver in _json_section(obj, section, origin).items():
+            out.append(_json_dep(name, ver, origin, section))
+    platform = _json_section(_json_section(obj, "config", origin), "platform", origin)
     if "php" in platform:
-        out.append(_dep("php", platform["php"], origin + ":platform"))
+        out.append(_json_dep("php", platform["php"], origin + ":platform", "config.platform"))
     return out
 
 def parse_gemfile(text, origin="Gemfile"):
@@ -202,12 +230,16 @@ _IMAGE_PRODUCTS = {"python", "node", "php", "ruby", "postgres", "postgresql"}
 def _image_dep(image, origin):
     image = image.strip().strip('"\'')
     name_tag = image.split("/")[-1]
-    if ":" not in name_tag:
-        return None
-    name, tag = name_tag.split(":", 1)
+    name = re.split(r"[:@]", name_tag)[0]
     if name.lower() not in _IMAGE_PRODUCTS:
         return None
-    return _dep(name, tag, origin)
+    ref = name_tag.split("@", 1)[0]  # a digest pins an image, not a version
+    if ":" not in ref:
+        # No tag: Docker means implicit :latest (digest-only: version
+        # unnamed). Surface as UNKNOWN like explicit :latest, never drop
+        # a known product from coverage silently.
+        return _dep(name, "*" if "@" in name_tag else "latest", origin)
+    return _dep(name, ref.split(":", 1)[1] or "latest", origin)
 
 def parse_dockerfile(text, origin="Dockerfile"):
     out = []
@@ -430,7 +462,19 @@ def main(argv=None):
     if not deps:
         print("لا مدخلات: مرّر --file و/أو --runtime / no inputs: pass --file and/or --runtime", file=sys.stderr)
         return 2
-    today = date.fromisoformat(a.today) if a.today else date.today()
+    if a.today is None:
+        today = date.today()
+    elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", a.today):
+        try:
+            today = date.fromisoformat(a.today)
+        except ValueError:
+            print(f"خطأ في قراءة الإدخال / input error: --today '{a.today}' "
+                  f"is not a real calendar date (expected YYYY-MM-DD)", file=sys.stderr)
+            return 2
+    else:
+        print(f"خطأ في قراءة الإدخال / input error: --today '{a.today}' "
+              f"must be YYYY-MM-DD", file=sys.stderr)
+        return 2
     data = load_data()
     results = scan(deps, data, today, a.warn_days)
     if a.format == "json":

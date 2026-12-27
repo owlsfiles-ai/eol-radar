@@ -97,6 +97,26 @@ class TestParsing(unittest.TestCase):
         c = parse_compose((SAMPLES / "laravel-app/docker-compose.yml").read_text())
         self.assertEqual([(x["name"], x["version"]) for x in c], [("postgres", "14")])
 
+    def test_untagged_or_digest_only_image_is_unknown_not_dropped(self):
+        # Docker semantics: no tag = implicit :latest; digest-only pins an
+        # image but names no version. Both must surface as UNKNOWN (the
+        # tool's "unknowns are never silently dropped" rule), exactly like
+        # an explicit :latest already does -- not vanish from coverage.
+        d = parse_dockerfile("FROM python\nFROM node@sha256:abc123\nFROM base\n")
+        self.assertEqual({(x["name"], x["version"], x["spec"]) for x in d},
+                         {("python", "latest", "wildcard"),
+                          ("node", "*", "wildcard")})
+        c = parse_compose("services:\n  db:\n    image: postgres\n")
+        self.assertEqual([(x["name"], x["version"], x["spec"]) for x in c],
+                         [("postgres", "latest", "wildcard")])
+        res = scan(d + c, DATA, TODAY)
+        self.assertEqual(len(res), 3)
+        self.assertTrue(all(r["status"] == "UNKNOWN" for r in res))
+        # tagged + digest still resolves the tag, digest is not a version
+        t = parse_dockerfile("FROM python:3.11-slim@sha256:abc123\n")
+        self.assertEqual([(x["name"], x["version"], x["spec"]) for x in t],
+                         [("python", "3.11", "pinned")])
+
     def test_pyproject(self):
         deps = parse_pyproject((SAMPLES / "django-app/pyproject.toml").read_text())
         by = {d["name"]: d for d in deps}
@@ -155,6 +175,49 @@ class TestScanReportCli(unittest.TestCase):
         import io, contextlib
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(main([]), 2)
+
+class TestMalformedInput(unittest.TestCase):
+    # Valid JSON, wrong structure must be a clean input error (exit 2),
+    # never an AttributeError/TypeError traceback (exit 1, which CI
+    # would read as --fail-on's "EOL found").
+    def test_package_json_wrong_structure_raises_value_error(self):
+        for bad in ("[]", '"hello"', "null",
+                    '{"dependencies": ["django"]}',
+                    '{"devDependencies": "django"}',
+                    '{"engines": ["node"]}',
+                    '{"volta": "20.11.0"}',
+                    '{"dependencies": {"django": {"version": "3.2"}}}',
+                    '{"dependencies": {"django": null}}'):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_package_json(bad)
+
+    def test_composer_json_wrong_structure_raises_value_error(self):
+        for bad in ("[]", '{"require": ["php"]}', '{"config": "x"}',
+                    '{"config": {"platform": []}}',
+                    '{"require": {"php": ["8.1"]}}'):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_composer_json(bad)
+
+    def test_cli_malformed_package_json_exit_2_no_traceback(self):
+        import io, contextlib, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "package.json"
+            p.write_text("[]")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = main(["--file", str(p), "--today", "2026-12-25"])
+        self.assertEqual(code, 2)
+        self.assertIn("input error", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+    def test_cli_bad_today_exit_2_no_traceback(self):
+        import io, contextlib
+        for bad in ("2026-13-40", "2026-2-5", "20261225", "not-a-date", ""):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = main(["--runtime", "python=3.13", "--today", bad])
+            self.assertEqual(code, 2, bad)
+            self.assertNotIn("Traceback", err.getvalue(), bad)
 
 if __name__ == "__main__":
     unittest.main()

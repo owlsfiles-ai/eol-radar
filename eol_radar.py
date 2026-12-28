@@ -173,27 +173,67 @@ def parse_package_json(text, origin="package.json"):
         out.append(_json_dep("node", volta["node"], origin + ":volta", "volta"))
     return out
 
+# Same structural rule as the JSON parsers above: valid TOML with the
+# wrong shape (project = "x", dependencies = "django==3.2" iterated
+# char-by-char into garbage deps, ...) is an input error (ValueError
+# -> exit 2), never an AttributeError traceback (exit 1, which CI
+# reads as --fail-on's "EOL found") and never silently swallowed.
+def _toml_err(origin, where, want, got):
+    return ValueError(f"{origin}: بنية TOML غير صالحة / invalid TOML structure: "
+                      f"'{where}' must be {want}, got {type(got).__name__}")
+
+def _toml_table(obj, key, origin, where):
+    sec = obj.get(key)
+    if sec is None:  # absent section = no entries (TOML has no null)
+        return {}
+    if not isinstance(sec, dict):
+        raise _toml_err(origin, where, "a table", sec)
+    return sec
+
 def parse_pyproject(text, origin="pyproject.toml"):
     out = []
     try:
         import tomllib
-        obj = tomllib.loads(text)
-    except Exception:
-        obj = None
-    if obj is not None:
-        proj = obj.get("project") or {}
-        if proj.get("requires-python"):
-            out.append(_dep("python", proj["requires-python"], origin + ":requires-python"))
-        for req in proj.get("dependencies") or []:
-            out += parse_requirements(str(req), origin)
-        poetry = ((obj.get("tool") or {}).get("poetry") or {}).get("dependencies") or {}
-        for name, ver in poetry.items():
-            if isinstance(ver, dict):
-                ver = ver.get("version", "*")
-            out.append(_dep("python" if name.lower() == "python" else name, ver, origin + ":poetry"))
+    except ImportError:  # Python < 3.11: regex fallback, requires-python only
+        for m in re.finditer(r'requires-python\s*=\s*"([^"]+)"', text):
+            out.append(_dep("python", m.group(1), origin))
         return out
-    for m in re.finditer(r'requires-python\s*=\s*"([^"]+)"', text):
-        out.append(_dep("python", m.group(1), origin))
+    try:
+        obj = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise ValueError(f"{origin}: TOML غير صالح / invalid TOML: {e}") from e
+    proj = _toml_table(obj, "project", origin, "project")
+    req_py = proj.get("requires-python")
+    if req_py is not None:
+        if not isinstance(req_py, str):
+            raise _toml_err(origin, "project.requires-python", "a string", req_py)
+        if req_py:
+            out.append(_dep("python", req_py, origin + ":requires-python"))
+    deps = proj.get("dependencies")
+    if deps is not None:
+        if not isinstance(deps, list):
+            raise _toml_err(origin, "project.dependencies", "an array of strings", deps)
+        for req in deps:
+            if not isinstance(req, str):
+                raise _toml_err(origin, "project.dependencies[]", "a string", req)
+            out += parse_requirements(req, origin)
+    poetry = _toml_table(_toml_table(_toml_table(obj, "tool", origin, "tool"),
+                                     "poetry", origin, "tool.poetry"),
+                         "dependencies", origin, "tool.poetry.dependencies")
+    for name, ver in poetry.items():
+        # str | {version=...} | [{version=...}, ...] (multiple constraints;
+        # list entries must be tables, a bare string there is invalid)
+        for entry in ver if isinstance(ver, list) else [ver]:
+            if isinstance(entry, dict):
+                entry = entry.get("version", "*")  # git/path dep: no version
+            elif isinstance(ver, list):
+                raise _toml_err(origin, f"tool.poetry.dependencies.{name}[]",
+                                "a table", entry)
+            if not isinstance(entry, str):
+                raise _toml_err(origin, f"tool.poetry.dependencies.{name}",
+                                "a string or table", entry)
+            out.append(_dep("python" if name.lower() == "python" else name,
+                            entry, origin + ":poetry"))
     return out
 
 def parse_composer_json(text, origin="composer.json"):

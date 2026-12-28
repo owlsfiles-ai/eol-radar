@@ -210,6 +210,73 @@ class TestMalformedInput(unittest.TestCase):
         self.assertIn("input error", err.getvalue())
         self.assertNotIn("Traceback", err.getvalue())
 
+    # Same bug class in pyproject.toml: valid TOML, wrong structure
+    # crashed with AttributeError/TypeError (exit 1 = --fail-on's
+    # "EOL found"), or was silently swallowed char-by-char
+    # (dependencies = "django==3.2" -> deps named d, j, a, ...).
+    def test_pyproject_wrong_structure_raises_value_error(self):
+        for bad in ('project = "x"',
+                    'project = 123',
+                    'tool = "x"',
+                    '[tool]\npoetry = "x"',
+                    '[tool.poetry]\ndependencies = ["django"]',
+                    '[tool.poetry]\ndependencies = "django"',
+                    '[project]\ndependencies = "django==3.2"',
+                    '[project]\ndependencies = 123',
+                    '[project]\ndependencies = {django = "3.2"}',
+                    '[project]\ndependencies = [123]',
+                    '[project]\ndependencies = [true]',
+                    '[project]\ndependencies = [["django==3.2"]]',
+                    '[project]\nrequires-python = 3.11',
+                    '[project]\nrequires-python = [">=3.10"]',
+                    '[tool.poetry.dependencies]\ndjango = 3',
+                    '[tool.poetry.dependencies]\ndjango = {version = 3}',
+                    '[tool.poetry.dependencies]\ndjango = ["^3.2"]',
+                    '[project\nrequires-python = ">=3.10"'):  # syntax error
+            with self.assertRaises(ValueError, msg=bad):
+                parse_pyproject(bad)
+
+    def test_pyproject_error_names_file_section_and_type(self):
+        with self.assertRaises(ValueError) as cm:
+            parse_pyproject('project = "x"')
+        msg = str(cm.exception)
+        for needle in ("pyproject.toml", "project", "str"):
+            self.assertIn(needle, msg)
+
+    def test_pyproject_valid_shapes_unchanged(self):
+        deps = parse_pyproject('[project]\nrequires-python = ">=3.10"\n'
+                               'dependencies = ["Django>=4.2,<5.0", "requests==2.31.0"]\n')
+        self.assertEqual([(d["name"], d["version"], d["spec"]) for d in deps],
+                         [("python", "3.10", "range"), ("django", "4.2", "range"),
+                          ("requests", "2.31.0", "pinned")])
+        deps = parse_pyproject('[tool.poetry.dependencies]\npython = "^3.10"\n'
+                               'django = {version = "^4.2", extras = ["argon2"]}\n'
+                               'requests = "^2.31"\n'
+                               'local = {path = "../local"}\n')  # no version -> *
+        self.assertEqual([(d["name"], d["version"], d["spec"]) for d in deps],
+                         [("python", "3.10", "range"), ("django", "4.2", "range"),
+                          ("requests", "2.31", "range"), ("local", "*", "wildcard")])
+        # poetry multiple-constraints: list of tables, each surfaced
+        deps = parse_pyproject('[tool.poetry.dependencies]\n'
+                               'django = [{version = "^3.2"}, {version = "^4.2"}]\n')
+        self.assertEqual([(d["name"], d["version"], d["spec"]) for d in deps],
+                         [("django", "3.2", "range"), ("django", "4.2", "range")])
+        self.assertEqual(parse_pyproject(""), [])
+        self.assertEqual(parse_pyproject('[build-system]\nrequires = ["setuptools"]\n'), [])
+
+    def test_cli_malformed_pyproject_exit_2_no_traceback(self):
+        import io, contextlib, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "pyproject.toml"
+            p.write_text('[project]\ndependencies = "django==3.2"\n')
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = main(["--file", str(p), "--today", "2026-12-25",
+                             "--fail-on", "eol"])
+        self.assertEqual(code, 2)
+        self.assertIn("input error", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
     def test_cli_bad_today_exit_2_no_traceback(self):
         import io, contextlib
         for bad in ("2026-13-40", "2026-2-5", "20261225", "not-a-date", ""):

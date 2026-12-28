@@ -1,5 +1,14 @@
 # eol-radar — رادار التبعيات منتهية الدعم
 
+<!-- downloads:start -->
+## ⬇️ التحميل | Download
+
+- [eol-radar-v0.1.0.zip](https://github.com/owlsfiles-ai/eol-radar/releases/download/v0.1.0/eol-radar-v0.1.0.zip)
+- [SHA256SUMS.txt](https://github.com/owlsfiles-ai/eol-radar/releases/download/v0.1.0/SHA256SUMS.txt)
+- [صفحة الإصدارات | All releases](https://github.com/owlsfiles-ai/eol-radar/releases)
+<!-- downloads:end -->
+
+
 Answers one question per dependency/runtime: **if a vulnerability appears in
 this branch, will a security fix still come — and if not, which branch do I
 upgrade to, by when, and how safely?** Local only, standard library only, no

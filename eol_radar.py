@@ -190,6 +190,51 @@ def _toml_table(obj, key, origin, where):
         raise _toml_err(origin, where, "a table", sec)
     return sec
 
+def _req_array(value, origin, where, dep_origin, allow_include=False):
+    """PEP 508 requirement strings array -> deps. dependency-groups
+    (PEP 735) also allows {include-group = "x"} entries: the referenced
+    group is parsed in its own right, so the entry itself adds nothing."""
+    if not isinstance(value, list):
+        raise _toml_err(origin, where, "an array of strings", value)
+    out = []
+    for req in value:
+        if isinstance(req, dict) and allow_include:
+            inc = req.get("include-group")
+            if not isinstance(inc, str) or set(req) != {"include-group"}:
+                raise _toml_err(origin, where + "[]",
+                                'a string or {include-group = "..."}', req)
+            continue
+        if not isinstance(req, str):
+            raise _toml_err(origin, where + "[]", "a string", req)
+        out += parse_requirements(req, dep_origin)
+    return out
+
+def _req_groups(table, origin, where, allow_include=False):
+    """Table of group-name -> requirement array (optional-dependencies,
+    dependency-groups, pdm dev-dependencies)."""
+    out = []
+    for group, reqs in table.items():
+        out += _req_array(reqs, origin, f"{where}.{group}",
+                          f"{origin}:{where}[{group}]", allow_include)
+    return out
+
+def _poetry_deps(table, origin, where, dep_origin):
+    out = []
+    for name, ver in table.items():
+        # str | {version=...} | [{version=...}, ...] (multiple constraints;
+        # list entries must be tables, a bare string there is invalid)
+        for entry in ver if isinstance(ver, list) else [ver]:
+            if isinstance(entry, dict):
+                entry = entry.get("version", "*")  # git/path dep: no version
+            elif isinstance(ver, list):
+                raise _toml_err(origin, f"{where}.{name}[]", "a table", entry)
+            if not isinstance(entry, str):
+                raise _toml_err(origin, f"{where}.{name}",
+                                "a string or table", entry)
+            out.append(_dep("python" if name.lower() == "python" else name,
+                            entry, dep_origin))
+    return out
+
 def parse_pyproject(text, origin="pyproject.toml"):
     out = []
     try:
@@ -211,29 +256,43 @@ def parse_pyproject(text, origin="pyproject.toml"):
             out.append(_dep("python", req_py, origin + ":requires-python"))
     deps = proj.get("dependencies")
     if deps is not None:
-        if not isinstance(deps, list):
-            raise _toml_err(origin, "project.dependencies", "an array of strings", deps)
-        for req in deps:
-            if not isinstance(req, str):
-                raise _toml_err(origin, "project.dependencies[]", "a string", req)
-            out += parse_requirements(req, origin)
-    poetry = _toml_table(_toml_table(_toml_table(obj, "tool", origin, "tool"),
-                                     "poetry", origin, "tool.poetry"),
-                         "dependencies", origin, "tool.poetry.dependencies")
-    for name, ver in poetry.items():
-        # str | {version=...} | [{version=...}, ...] (multiple constraints;
-        # list entries must be tables, a bare string there is invalid)
-        for entry in ver if isinstance(ver, list) else [ver]:
-            if isinstance(entry, dict):
-                entry = entry.get("version", "*")  # git/path dep: no version
-            elif isinstance(ver, list):
-                raise _toml_err(origin, f"tool.poetry.dependencies.{name}[]",
-                                "a table", entry)
-            if not isinstance(entry, str):
-                raise _toml_err(origin, f"tool.poetry.dependencies.{name}",
-                                "a string or table", entry)
-            out.append(_dep("python" if name.lower() == "python" else name,
-                            entry, origin + ":poetry"))
+        out += _req_array(deps, origin, "project.dependencies", origin)
+    # Group sections are real dependencies too: an EOL package declared
+    # only here must not pass silently (coverage honesty rule).
+    out += _req_groups(_toml_table(proj, "optional-dependencies", origin,
+                                   "project.optional-dependencies"),
+                       origin, "project.optional-dependencies")
+    out += _req_groups(_toml_table(obj, "dependency-groups", origin,
+                                   "dependency-groups"),
+                       origin, "dependency-groups", allow_include=True)
+    tool = _toml_table(obj, "tool", origin, "tool")
+    poetry_tbl = _toml_table(tool, "poetry", origin, "tool.poetry")
+    out += _poetry_deps(_toml_table(poetry_tbl, "dependencies", origin,
+                                    "tool.poetry.dependencies"),
+                        origin, "tool.poetry.dependencies", origin + ":poetry")
+    out += _poetry_deps(_toml_table(poetry_tbl, "dev-dependencies", origin,
+                                    "tool.poetry.dev-dependencies"),
+                        origin, "tool.poetry.dev-dependencies",
+                        origin + ":poetry[dev-dependencies]")
+    for group, gtbl in _toml_table(poetry_tbl, "group", origin,
+                                   "tool.poetry.group").items():
+        if not isinstance(gtbl, dict):
+            raise _toml_err(origin, f"tool.poetry.group.{group}", "a table", gtbl)
+        out += _poetry_deps(
+            _toml_table(gtbl, "dependencies", origin,
+                        f"tool.poetry.group.{group}.dependencies"),
+            origin, f"tool.poetry.group.{group}.dependencies",
+            f"{origin}:poetry[group.{group}]")
+    uv = _toml_table(tool, "uv", origin, "tool.uv")
+    for key in ("dev-dependencies", "constraint-dependencies",
+                "override-dependencies"):
+        if uv.get(key) is not None:
+            out += _req_array(uv[key], origin, f"tool.uv.{key}",
+                              f"{origin}:uv[{key}]")
+    pdm = _toml_table(tool, "pdm", origin, "tool.pdm")
+    out += _req_groups(_toml_table(pdm, "dev-dependencies", origin,
+                                   "tool.pdm.dev-dependencies"),
+                       origin, "tool.pdm.dev-dependencies")
     return out
 
 def parse_composer_json(text, origin="composer.json"):

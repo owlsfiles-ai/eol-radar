@@ -288,3 +288,59 @@ class TestMalformedInput(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestPyprojectGroups(unittest.TestCase):
+    # Silent-coverage defect: an EOL dependency declared only in
+    # optional-dependencies / dependency-groups / poetry or uv groups
+    # was dropped entirely, so a scan could pass clean (exit 0 under
+    # --fail-on eol) while e.g. Django 3.2 sat in the file.
+    SECTIONS = (
+        '[project]\nname = "x"\n[project.optional-dependencies]\nlegacy = ["django==3.2.25"]\n',
+        '[project]\nname = "x"\n[dependency-groups]\ndev = ["django==3.2.25"]\n',
+        '[tool.poetry.group.dev.dependencies]\ndjango = "^3.2"\n',
+        '[tool.poetry.dev-dependencies]\ndjango = "^3.2"\n',
+        '[tool.uv]\ndev-dependencies = ["django==3.2.25"]\n',
+        '[tool.uv]\noverride-dependencies = ["django==3.2.25"]\n',
+        '[tool.pdm.dev-dependencies]\ndev = ["django==3.2.25"]\n',
+    )
+
+    def test_group_sections_are_not_silently_dropped(self):
+        for text in self.SECTIONS:
+            deps = parse_pyproject(text)
+            self.assertEqual([d["name"] for d in deps], ["django"], text)
+            res = scan(deps, DATA, TODAY)
+            self.assertEqual(res[0]["status"], "NO_FIX_COMING", text)
+
+    def test_dependency_groups_include_group_entry(self):
+        deps = parse_pyproject('[dependency-groups]\n'
+                               'test = ["django==3.2.25"]\n'
+                               'dev = [{include-group = "test"}, "requests==2.31.0"]\n')
+        self.assertEqual(sorted(d["name"] for d in deps), ["django", "requests"])
+
+    def test_group_sections_wrong_structure_raises_value_error(self):
+        for bad in ('[project]\noptional-dependencies = ["django==3.2"]',
+                    '[project.optional-dependencies]\nlegacy = "django==3.2"',
+                    '[project.optional-dependencies]\nlegacy = [123]',
+                    'dependency-groups = ["django==3.2"]',
+                    '[dependency-groups]\ndev = "django==3.2"',
+                    '[dependency-groups]\ndev = [123]',
+                    '[dependency-groups]\ndev = [{include-group = 3}]',
+                    '[tool.poetry]\ngroup = "x"',
+                    '[tool.poetry.group.dev]\ndependencies = ["django"]',
+                    '[tool.poetry.dev-dependencies]\ndjango = 3',
+                    '[tool.uv]\ndev-dependencies = "django==3.2"',
+                    '[tool.uv]\ndev-dependencies = [123]',
+                    '[tool.pdm.dev-dependencies]\ndev = "django==3.2"'):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_pyproject(bad)
+
+    def test_cli_fail_on_eol_sees_optional_dependencies(self):
+        import io, contextlib, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "pyproject.toml"
+            p.write_text('[project]\nname = "x"\ndependencies = ["requests==2.31.0"]\n'
+                         '[project.optional-dependencies]\nlegacy = ["django==3.2.25"]\n')
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = main(["--file", str(p), "--today", "2026-12-25",
+                             "--fail-on", "eol"])
+        self.assertEqual(code, 1)

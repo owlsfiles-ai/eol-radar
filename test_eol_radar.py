@@ -344,3 +344,83 @@ class TestPyprojectGroups(unittest.TestCase):
                 code = main(["--file", str(p), "--today", "2026-12-25",
                              "--fail-on", "eol"])
         self.assertEqual(code, 1)
+
+
+class TestPackageJsonPeerOptional(unittest.TestCase):
+    def test_peer_and_optional_dependencies_are_read(self):
+        deps = parse_package_json(
+            '{"peerDependencies": {"django": "3.2.25"},'
+            ' "optionalDependencies": {"react": "17.0.2"}}')
+        by = {d["name"]: d for d in deps}
+        self.assertEqual(by["django"]["origin"],
+                         "package.json:peerDependencies")
+        self.assertEqual(by["react"]["origin"],
+                         "package.json:optionalDependencies")
+
+    def test_malformed_peer_section_is_input_error(self):
+        for bad in ('{"peerDependencies": ["django"]}',
+                    '{"optionalDependencies": {"django": {"v": 1}}}'):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_package_json(bad)
+
+    def test_cli_fail_on_eol_sees_peer_dependencies(self):
+        import io, contextlib, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "package.json"
+            p.write_text('{"name": "x", "peerDependencies": '
+                         '{"django": "3.2.25"}}')
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = main(["--file", str(p), "--today", "2026-12-25",
+                             "--fail-on", "eol"])
+        self.assertEqual(code, 1)
+
+class TestOverridesAndPeerRange(unittest.TestCase):
+    def test_overrides_resolutions_pnpm_read_recursively(self):
+        deps = parse_package_json(
+            '{"overrides": {"django@<4": "3.2.25",'
+            '              "a": {"react": "17.0.2"},'
+            '              "express": "$express"},'
+            ' "resolutions": {"node": "18.0.0"},'
+            ' "pnpm": {"overrides": {"@scope/pkg@2": "1.0.0"}}}')
+        by = {d["name"]: d for d in deps}
+        self.assertEqual(by["django"]["origin"], "package.json:overrides")
+        self.assertIn("react", by)
+        self.assertNotIn("express", by)      # $ref already counted
+        self.assertEqual(by["node"]["origin"], "package.json:resolutions")
+        self.assertIn("@scope/pkg", by)
+
+    def test_cli_fail_on_eol_sees_overrides(self):
+        import io, contextlib, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "package.json"
+            p.write_text('{"dependencies": {"react": "18.2.0"},'
+                         ' "overrides": {"django": "3.2.25"}}')
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = main(["--file", str(p), "--today", "2026-12-25",
+                             "--fail-on", "eol"])
+        self.assertEqual(code, 1)
+
+    def test_peer_wide_range_does_not_fail_ci_but_pinned_peer_does(self):
+        import io, contextlib, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "package.json"
+            p.write_text('{"peerDependencies": {"django": ">=3.2 <6"}}')
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--file", str(p),
+                                       "--today", "2026-12-25",
+                                       "--fail-on", "eol"]), 0)
+            p.write_text('{"peerDependencies": {"django": "3.2.25"}}')
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--file", str(p),
+                                       "--today", "2026-12-25",
+                                       "--fail-on", "eol"]), 1)
+
+    def test_same_dep_in_three_sections_is_one_finding(self):
+        deps = parse_package_json(
+            '{"devDependencies": {"django": "3.2.25"},'
+            ' "peerDependencies": {"django": "3.2.25"},'
+            ' "optionalDependencies": {"django": "3.2.25"}}')
+        results = scan(deps, DATA, TODAY)
+        self.assertEqual(len(results), 1)
+        self.assertIn("peerDependencies", results[0]["origin"])
+        self.assertFalse(results[0]["peer"])   # also a real dev dep

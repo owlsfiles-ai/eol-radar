@@ -159,12 +159,61 @@ def _json_dep(name, ver, origin, where):
                          f"got {type(ver).__name__}")
     return _dep(name, ver, origin)
 
+def _override_name(key):
+    # "django@<4" -> django; "@scope/pkg@2" -> @scope/pkg; plain stays
+    if key.startswith("@"):
+        parts = key.split("@")
+        return "@" + parts[1] if len(parts) > 1 else key
+    return key.split("@")[0]
+
+
+def _json_overrides(table, origin, section):
+    out = []
+    for key, ver in table.items():
+        if isinstance(ver, dict):
+            out += _json_overrides(ver, origin, section)
+        elif isinstance(ver, str) and ver.startswith("$"):
+            continue            # reference to a declared dependency
+        else:
+            out.append(_json_dep(_override_name(key), ver,
+                                 f"{origin}:{section}", section))
+    return out
+
+
 def parse_package_json(text, origin="package.json"):
     obj = _json_obj(text, origin)
     out = []
-    for section in ("dependencies", "devDependencies"):
+    # peer/optional are real declarations too: a library pinning an EOL
+    # peer range, or an optional native dep stuck on an EOL branch, was
+    # silently skipped, so --fail-on eol exited 0 over it. Their origin
+    # names the section, like the pyproject group origins do.
+    for section in ("dependencies", "devDependencies",
+                    "peerDependencies", "optionalDependencies"):
+        dep_origin = origin if section in ("dependencies",
+                                           "devDependencies") \
+            else f"{origin}:{section}"
         for name, ver in _json_section(obj, section, origin).items():
-            out.append(_json_dep(name, ver, origin, section))
+            dep = _json_dep(name, ver, dep_origin, section)
+            if section == "peerDependencies":
+                dep["peer"] = True
+            out.append(dep)
+    # overrides/resolutions pin transitive versions — exactly how an
+    # EOL branch gets forced into a tree while dependencies look
+    # clean. Values may nest ({"a": {"b": "1.0"}}) and keys may carry
+    # a range ("django@<4", "@scope/pkg@2"). "$name" references point
+    # at dependencies already counted, so they are not double-read.
+    for section in ("overrides", "resolutions"):
+        out += _json_overrides(_json_section(obj, section, origin),
+                               origin, section)
+    pnpm = _json_section(obj, "pnpm", origin)
+    if "overrides" in pnpm:
+        if not isinstance(pnpm["overrides"], dict):
+            raise ValueError(f"{origin}: بنية JSON غير صالحة / invalid "
+                             "JSON structure: 'pnpm.overrides' must be "
+                             "an object, got "
+                             f"{type(pnpm['overrides']).__name__}")
+        out += _json_overrides(pnpm["overrides"], origin,
+                               "pnpm.overrides")
     engines = _json_section(obj, "engines", origin)
     if "node" in engines:
         out.append(_json_dep("node", engines["node"], origin + ":engines", "engines"))
@@ -396,23 +445,33 @@ def parse_file(path):
 
 def scan(deps, data, today, warn_days=180):
     aliases = data.get("package_aliases", {})
-    seen, results = set(), []
+    seen, results = {}, []
     for d in deps:
         if isinstance(d, tuple):  # backward compat (name, version)
             d = {"name": d[0], "version": d[1], "spec": "pinned", "origin": ""}
         product = aliases.get(d["name"], d["name"])
-        key = (product, d["version"], d["spec"], d.get("origin", ""))
+        # Same package+version+spec in several sections (dev+peer+
+        # optional is common) is one finding with several origins,
+        # not three EOL packages in the summary.
+        key = (product, d["version"], d["spec"])
         if key in seen:
+            prev = seen[key]
+            origin = d.get("origin", "")
+            if origin and origin not in prev["origin"].split("; "):
+                prev["origin"] = (prev["origin"] + "; " + origin).strip("; ")
+            prev["peer"] = prev.get("peer", False) and bool(d.get("peer"))
             continue
-        seen.add(key)
         if product in data["products"]:
-            results.append(classify(product, d["version"], data, today,
-                                    warn_days, d["spec"], d.get("origin", "")))
+            result = classify(product, d["version"], data, today,
+                              warn_days, d["spec"], d.get("origin", ""))
         else:
-            results.append({"product": d["name"], "version": d["version"],
-                            "spec": d["spec"], "origin": d.get("origin", ""),
-                            "provisional": d["spec"] != "pinned",
-                            "status": "UNKNOWN", "eol": None, "source": None})
+            result = {"product": d["name"], "version": d["version"],
+                      "spec": d["spec"], "origin": d.get("origin", ""),
+                      "provisional": d["spec"] != "pinned",
+                      "status": "UNKNOWN", "eol": None, "source": None}
+        result["peer"] = bool(d.get("peer"))
+        seen[key] = result
+        results.append(result)
     order = {"NO_FIX_COMING": 0, "WINDOW_CLOSING": 1, "SUPPORTED": 2, "UNKNOWN": 3}
     return sorted(results, key=lambda r: (order[r["status"]],
                                           r.get("days_to_eol") if r.get("days_to_eol") is not None else 10**9,
@@ -584,7 +643,12 @@ def main(argv=None):
         print(report(results, today, data))
     if a.fail_on != "never":
         bad = {"NO_FIX_COMING"} | ({"WINDOW_CLOSING"} if a.fail_on == "window" else set())
-        if any(r["status"] in bad for r in results):
+        # A peer *range* is a compatibility declaration, not an
+        # installed version: it must not redden CI when it also
+        # allows supported branches. A peer pinned to EOL still fails.
+        if any(r["status"] in bad
+               and not (r.get("peer") and r["spec"] == "range")
+               for r in results):
             return 1
     return 0
 

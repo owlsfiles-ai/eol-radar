@@ -17,7 +17,7 @@ what is end-of-life, what closes soon with days remaining, what is supported,
 and what it does not know — declared, not hidden — with a suggested upgrade
 target and a staged safety plan per line.
 
-Detected formats: `requirements*.txt`, `package.json` (engines/volta),
+Detected formats: `requirements*.txt`, `package.json` (dependencies, dev/peer/optional, engines/volta),
 `pyproject.toml`, `composer.json`, `Gemfile`/`Gemfile.lock`, `Dockerfile`,
 `docker-compose.yml`, and version files (`.nvmrc`, `.python-version`, …).
 Coverage: Python, Node.js, Django, PHP, Laravel, Ruby, Rails, PostgreSQL —

@@ -108,6 +108,11 @@ def classify(product, version, data, today, warn_days=180, spec="pinned", origin
 
 def _spec_of(raw):
     raw = str(raw).strip()
+    if re.search(r"(^|\s)(git\+|npm:|file:|https?://|workspace:|link:|portal:)", raw) or "!=" in raw:
+        return raw, "wildcard"  # unresolvable scheme/exclusion: UNKNOWN, never pinned
+    m = re.fullmatch(r"v?(\d+(?:\.\d+)*)(?:\.(?:x|\*))?", raw, re.I)
+    if m:
+        return m.group(1), "pinned"  # 18.x / 10.* determine their branch
     if raw in ("", "*", "latest") or "x" in raw.lower().split(".")[-1:] and not re.search(r"\d+\.\d+", raw):
         return raw, "wildcard"
     if re.search(r"(>=|<=|>|<|~=|\^|~|\|\||\s-\s|,)", raw):
@@ -124,8 +129,13 @@ def parse_requirements(text, origin="requirements.txt"):
     out = []
     for line in text.splitlines():
         line = line.split("#")[0].split(";")[0].strip()
-        if not line or line.startswith("-") or "://" in line:
+        if line.startswith(("-r ", "-c ", "--requirement", "--constraint")):
+            out.append({"name": line.split()[-1], "version": "*", "spec": "wildcard", "origin": origin + " (include not followed)"}); continue
+        if not line or line.startswith("-"):
             continue
+        if " @ " in line or "://" in line:
+            nm = re.match(r"([A-Za-z0-9_.\-]+)", line)
+            out.append({"name": (nm.group(1) if nm else line).lower(), "version": "*", "spec": "wildcard", "origin": origin + " (direct reference)"}); continue
         m = re.match(r"([A-Za-z0-9_.\-]+)\s*(?:\[[^\]]*\])?\s*(.*)$", line)
         if m:
             out.append(_dep(m.group(1), m.group(2) or "*", origin))
@@ -600,7 +610,7 @@ def main(argv=None):
     ap.add_argument("--today", default=None, help="YYYY-MM-DD (testing)")
     ap.add_argument("--warn-days", type=int, default=180)
     ap.add_argument("--format", choices=("text", "json"), default="text")
-    ap.add_argument("--fail-on", choices=("eol", "window", "never"), default="never",
+    ap.add_argument("--fail-on", choices=("eol", "window", "unknown", "never"), default="never",
                     help="exit 1 if any NO_FIX_COMING (eol) or also WINDOW_CLOSING (window); for CI")
     a = ap.parse_args(argv)
     deps = []
@@ -633,7 +643,10 @@ def main(argv=None):
         print(f"خطأ في قراءة الإدخال / input error: --today '{a.today}' "
               f"must be YYYY-MM-DD", file=sys.stderr)
         return 2
-    data = load_data()
+    try:
+        data = load_data()
+    except (OSError, ValueError, KeyError) as e:
+        print(f"خطأ في قراءة الإدخال / input error: embedded data unreadable: {e}", file=sys.stderr); return 2
     results = scan(deps, data, today, a.warn_days)
     if a.format == "json":
         print(json.dumps({"date": today.isoformat(), "data_compiled": data["_meta"]["compiled"],
@@ -642,12 +655,12 @@ def main(argv=None):
     else:
         print(report(results, today, data))
     if a.fail_on != "never":
-        bad = {"NO_FIX_COMING"} | ({"WINDOW_CLOSING"} if a.fail_on == "window" else set())
+        bad = {"NO_FIX_COMING"} | ({"WINDOW_CLOSING"} if a.fail_on in ("window",) else set()) | ({"UNKNOWN"} if a.fail_on == "unknown" else set())
         # A peer *range* is a compatibility declaration, not an
         # installed version: it must not redden CI when it also
         # allows supported branches. A peer pinned to EOL still fails.
         if any(r["status"] in bad
-               and not (r.get("peer") and r["spec"] == "range")
+               and r["spec"] != "range"
                for r in results):
             return 1
     return 0

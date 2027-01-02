@@ -3,8 +3,8 @@
 <!-- downloads:start -->
 ## ⬇️ التحميل | Download
 
-- [eol-radar-v0.1.0.zip](https://github.com/owlsfiles-ai/eol-radar/releases/download/v0.1.0/eol-radar-v0.1.0.zip)
-- [SHA256SUMS.txt](https://github.com/owlsfiles-ai/eol-radar/releases/download/v0.1.0/SHA256SUMS.txt)
+- [eol-radar-v0.1.1.zip](https://github.com/owlsfiles-ai/eol-radar/releases/download/v0.1.1/eol-radar-v0.1.1.zip)
+- [SHA256SUMS.txt](https://github.com/owlsfiles-ai/eol-radar/releases/download/v0.1.1/SHA256SUMS.txt)
 - [صفحة الإصدارات | All releases](https://github.com/owlsfiles-ai/eol-radar/releases)
 <!-- downloads:end -->
 
